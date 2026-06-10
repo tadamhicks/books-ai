@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import boto3
+from cachetools import TTLCache
 from opentelemetry import trace
 
 from app.config import settings
@@ -130,6 +131,9 @@ class BedrockClient:
             region_name=settings.bedrock_region,
         )
         self.tracer = get_tracer()
+        
+        # Cache for AI-generated summaries (TTL = 1 hour)
+        self._summary_cache: TTLCache = TTLCache(maxsize=1000, ttl=3600)
 
         meter = get_meter()
         self._token_counter = meter.create_counter(
@@ -218,12 +222,21 @@ class BedrockClient:
         self, title: str, author_first: str, author_last: str, exists: bool
     ) -> Tuple[Optional[str], Optional[str]]:
         """Fetch a book summary or suggestions. Adds span events + domain attributes."""
+        op = "summary" if exists else "suggestions"
+        
+        # Check cache for summaries (not suggestions - they should always be fresh)
+        if exists:
+            cache_key = f"{title.lower()}:{author_first.lower()}:{author_last.lower()}"
+            cached_summary = self._summary_cache.get(cache_key)
+            if cached_summary:
+                logger.info("Cache hit for summary: '%s' by %s %s", title, author_first, author_last)
+                return cached_summary, None
+        
         prompt = (
             SUMMARY_PROMPT.format(title=title, author_first=author_first, author_last=author_last)
             if exists
             else SUGGEST_PROMPT + f"\nTitle: {title}\nAuthor: {author_first} {author_last}"
         )
-        op = "summary" if exists else "suggestions"
         span_name = f"bedrock.{op}"
         logger.info("Fetching %s for '%s' by %s %s", op, title, author_first, author_last)
         with self.tracer.start_as_current_span(span_name) as span:
@@ -260,9 +273,16 @@ class BedrockClient:
                 span_name, usage.get("inputTokens", "?"), usage.get("outputTokens", "?"),
             )
             logger.debug("Bedrock %s full response: %s", op, response)
-            if exists:
-                return text.strip(), None
-            return None, text.strip() if text else None
+            
+            result_text = text.strip() if text else None
+            if exists and result_text:
+                # Cache the summary for future use
+                self._summary_cache[cache_key] = result_text
+                logger.info("Cached summary for '%s' by %s %s", title, author_first, author_last)
+                return result_text, None
+            elif exists:
+                return result_text, None
+            return None, result_text
 
     async def evaluate(self, title: str, author_first: str, author_last: str) -> BedrockOutcome:
         exists = await self.check_existence(title, author_first, author_last)
