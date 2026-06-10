@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
@@ -41,9 +41,9 @@ async def get_by_isbn(isbn: str, session: AsyncSession = Depends(get_session)):
 
 
 @router.post("", response_model=CreateResult, status_code=status.HTTP_201_CREATED)
-async def create_book(payload: BookCreate, session: AsyncSession = Depends(get_session)):
+async def create_book(payload: BookCreate, background_tasks: BackgroundTasks, session: AsyncSession = Depends(get_session)):
     service = BookService()
-    book, outcome, created = await service.create_book(session, payload)
+    book, outcome, created = await service.create_book(session, payload, background_tasks)
     if book:
         return CreateResult(created=created, book=book, note=None if created else "Book already exists")
     raise HTTPException(
